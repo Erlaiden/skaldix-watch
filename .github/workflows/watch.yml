@@ -1,0 +1,46 @@
+# Внешний сторож SKALDIX (16.12.2026, слово владельца): раз в 30 мин снаружи проверяет, жив ли сервер и исполнитель Реала.
+# Проблема 3 раза подряд за ~2 мин → открывается issue (GitHub присылает письмо владельцу); всё снова хорошо → issue закрывается.
+name: watch
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch: {}
+permissions:
+  issues: write
+concurrency: watch
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check api.skaldix.net/api/pub/alive
+        id: c
+        run: |
+          ok=0
+          for i in 1 2 3; do
+            body=$(curl -s -m 20 -w ' HTTP=%{http_code}' https://api.skaldix.net/api/pub/alive || echo "нет ответа сервера")
+            echo "$i: $body"
+            if echo "$body" | grep -q '"ok":true'; then ok=1; break; fi
+            sleep 45
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "body<<EOF" >> "$GITHUB_OUTPUT"; echo "$body" >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+      - name: open or close alarm issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OK: ${{ steps.c.outputs.ok }}
+          BODY: ${{ steps.c.outputs.body }}
+        run: |
+          open=$(gh issue list --state open --label down --json number --jq '.[].number')
+          if [ "$OK" = "1" ]; then
+            for n in $open; do gh issue close "$n" --comment "Снова в порядке: $BODY"; done
+          elif [ -z "$open" ]; then
+            gh label create down --color B60205 --force >/dev/null
+            gh issue create --label down --title "SKALDIX: Реал не отвечает (внешний сторож)" \
+              --body "Проверка снаружи 3 раза подряд неудачна.
+          Ответ: $BODY
+          executor_down — исполнитель Реала стоит; bybit_unreachable — нет связи с Bybit; нет ответа сервера — сервер или сайт API лежит."
+          else
+            gh issue comment "$open" --body "Всё ещё плохо: $BODY"
+          fi
