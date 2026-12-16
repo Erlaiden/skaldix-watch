@@ -1,9 +1,11 @@
-# Внешний сторож SKALDIX (16.12.2026, слово владельца): раз в 30 мин снаружи проверяет, жив ли сервер и исполнитель Реала.
-# Проблема 3 раза подряд за ~2 мин → открывается issue (GitHub присылает письмо владельцу); всё снова хорошо → issue закрывается.
+# Внешний сторож SKALDIX (16.12.2026, слово владельца): раз в 10 мин снаружи проверяет, жив ли сервер и исполнитель Реала.
+# Проблема 3 раза подряд за ~2 мин → тревога в Телеграм (если владелец добавил секреты TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID
+# в Settings → Secrets → Actions) и issue с меткой down; всё снова хорошо → «снова работает» и issue закрывается.
+# Здесь нет ни ключей, ни адресов, кроме публичного https://api.skaldix.net/api/pub/alive.
 name: watch
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch: {}
 permissions:
   issues: write
@@ -13,34 +15,50 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: check api.skaldix.net/api/pub/alive
+      - name: check
         id: c
         run: |
-          ok=0
+          ok=0; why=""
           for i in 1 2 3; do
-            body=$(curl -s -m 20 -w ' HTTP=%{http_code}' https://api.skaldix.net/api/pub/alive || echo "нет ответа сервера")
+            body=$(curl -s -m 20 -w ' HTTP=%{http_code}' https://api.skaldix.net/api/pub/alive || true)
             echo "$i: $body"
             if echo "$body" | grep -q '"ok":true'; then ok=1; break; fi
-            sleep 45
+            [ $i -lt 3 ] && sleep 45
           done
+          if [ $ok = 0 ]; then
+            case "$body" in
+              *executor_down*) why="Программа, которая открывает сделки, не работает. Новые сигналы сейчас не исполняются; стопы открытых сделок стоят на бирже.";;
+              *bybit_unreachable*) why="Нет связи с Bybit. Новые сделки не откроются, пока связь не вернётся; стопы открытых сделок стоят на бирже.";;
+              *db_unreachable*) why="База данных сервера не отвечает.";;
+              *) why="Сервер не отвечает (выключен, нет сети или упал сайт API). Стопы открытых сделок стоят на бирже.";;
+            esac
+          fi
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
-          echo "body<<EOF" >> "$GITHUB_OUTPUT"; echo "$body" >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
-      - name: open or close alarm issue
+          { echo "why<<EOF"; echo "$why"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+      - name: alarm
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           OK: ${{ steps.c.outputs.ok }}
-          BODY: ${{ steps.c.outputs.body }}
+          WHY: ${{ steps.c.outputs.why }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          tg() { [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ] && curl -s -m 20 -o /dev/null "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                   --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=$1" || true; }
+          now=$(date -u +'%d.%m %H:%M UTC')
           open=$(gh issue list --state open --label down --json number --jq '.[].number')
           if [ "$OK" = "1" ]; then
-            for n in $open; do gh issue close "$n" --comment "Снова в порядке: $BODY"; done
+            for n in $open; do
+              gh issue close "$n" --comment "Снова работает ($now)."
+              tg "🟢 SKALDIX Реал снова работает
+          $now — проверка снаружи прошла."
+            done
           elif [ -z "$open" ]; then
             gh label create down --color B60205 --force >/dev/null
-            gh issue create --label down --title "SKALDIX: Реал не отвечает (внешний сторож)" \
-              --body "Проверка снаружи 3 раза подряд неудачна.
-          Ответ: $BODY
-          executor_down — исполнитель Реала стоит; bybit_unreachable — нет связи с Bybit; нет ответа сервера — сервер или сайт API лежит."
-          else
-            gh issue comment "$open" --body "Всё ещё плохо: $BODY"
+            gh issue create --label down --title "SKALDIX Реал: тревога $now" --body "$WHY"
+            tg "🔴 SKALDIX Реал: тревога
+          $now
+          $WHY
+          Проверка снаружи не прошла 3 раза подряд. Когда всё вернётся, придёт 🟢."
           fi
